@@ -70,7 +70,8 @@ export class AccentDb {
 
 	/**
 	 * 查询某 expression+reading 的候选声调位置。
-	 * 先精确匹配 expression+reading；找不到则尝试仅按 reading 匹配（纯假名词典形）。
+	 * 先精确匹配 expression+reading；纯假名词（expression === reading）再补试
+	 * 空 reading 变体 key（kanjium 用空 reading 列表示「读音 = 词面」），最后按 reading 扫描兜底。
 	 * 返回候选位置列表（可能为空）。
 	 */
 	lookup(expression: string, reading: string): number[] {
@@ -78,8 +79,15 @@ export class AccentDb {
 		if (exact) {
 			return exact;
 		}
-		// 纯假名词：expression === reading，按 reading 兜底查一次
+		// 纯假名词：expression === reading。
+		// kanjium 数据用空 reading 列表示「读音 = 词面」（如 `イラスト\t\t0`），
+		// 而 Jitendex 等词典对纯假名词头返回 reading === expression，精确 key 必落空；
+		// 故先补试空 reading 变体 key，再按 reading 扫描兜底。
 		if (expression === reading) {
+			const emptyReading = this.index.get(`${expression}\t`);
+			if (emptyReading) {
+				return emptyReading;
+			}
 			for (const [key, positions] of this.index) {
 				const [e, r] = key.split("\t");
 				if (r === reading && (!e || e === reading)) {

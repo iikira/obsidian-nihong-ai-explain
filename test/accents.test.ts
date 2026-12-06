@@ -42,6 +42,16 @@ test("AccentDb：纯假名词按 reading 兜底", () => {
 	assert.deepEqual(db.lookup("やむ", "やむ"), [0]);
 });
 
+test("AccentDb：数据空 reading 行（读音=词面）按 expression===reading 命中", () => {
+	const db = new AccentDb();
+	// kanjium 对纯外来语用空 reading 列（`イラスト\t\t0`），
+	// 而 Jitendex 对纯假名词头返回 reading === expression（term_bank 行 `["イラスト","イラスト",…]`）
+	db.load("イラスト\t\t0\n");
+	assert.deepEqual(db.lookup("イラスト", "イラスト"), [0]);
+	// 空 reading 本身仍可精确查到
+	assert.deepEqual(db.lookup("イラスト", ""), [0]);
+});
+
 test("AccentDb：查无结果返回空数组", () => {
 	const db = new AccentDb();
 	db.load("病む\tやむ\t0\n");
