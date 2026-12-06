@@ -40,3 +40,22 @@ test("getFuriganaSegments：对齐失败兜底整段", () => {
 	assert.equal(segs.length, 1);
 	assert.equal(segs[0].text, "漢字x");
 });
+
+test("getFuriganaSegments：回溯不残留错误段（感慨深い）", () => {
+	// かんがいぶかい 的 い 在多个偏移都能匹配块 い（かんが·い / かんがいぶか·い），
+	// 先走失败路径。失败路径曾把假名段遗留在 result，外层汉字块的 pop 又弹错段，
+	// 导致返回 [{感慨深,かんが},{感慨深,かんがいぶか},{い,""}] —— 汉字块渲染两遍
+	const segs = getFuriganaSegments("感慨深い", "かんがいぶかい");
+	assert.deepEqual(segs, [
+		{ text: "感慨深", reading: "かんがいぶか" },
+		{ text: "い", reading: "" },
+	]);
+});
+
+test("getFuriganaSegments：回溯不残留错误段（節回し）", () => {
+	const segs = getFuriganaSegments("節回し", "ふしまわし");
+	assert.deepEqual(segs, [
+		{ text: "節回", reading: "ふしまわ" },
+		{ text: "し", reading: "" },
+	]);
+});

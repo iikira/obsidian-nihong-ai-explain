@@ -74,7 +74,14 @@ export function getFuriganaSegments(
 				return false;
 			}
 			result.push({ text: block.text, reading: "" });
-			return align(blockIndex + 1, readingOffset + blockText.length);
+			if (align(blockIndex + 1, readingOffset + blockText.length)) {
+				return true;
+			}
+			// 递归失败时必须回退本段——否则该段遗留 result，
+			// 外层汉字块循环的 result.pop() 会弹错段（弹走这里的遗留），
+			// 留下一个读了一半的错误汉字段（如 感慨深い => 感慨深+感慨深い 重复渲染）
+			result.pop();
+			return false;
 		}
 		// 汉字块：尝试所有可能的 reading 长度（至少 1）
 		for (

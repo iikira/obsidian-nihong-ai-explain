@@ -1,5 +1,10 @@
 import { setIcon, Platform } from "obsidian";
 import { selectionToCleanText } from "./utils/rubyText";
+import { logInfo } from "./log";
+import {
+	setActiveDocument,
+	clearActiveDocument,
+} from "./activeDoc";
 
 const FALLBACK_PILL_ID = "nihong-ai-pill";
 const LEXIS_PILL_SELECTOR = ".lexis-sel-pill";
@@ -41,6 +46,24 @@ export interface PillAction {
 }
 
 /**
+ * 单个文档（窗口）的绑定状态：监听、Lexis observer、fallback pill、计时器。
+ * Obsidian「新窗口打开」是独立 BrowserWindow，每个窗口都有自己的 document，
+ * 事件/选区/悬浮元素都按文档隔离（Lexis 的 WorkspaceDocuments 同款模式）。
+ */
+interface DocBinding {
+	doc: Document;
+	win: Window;
+	/** 解绑该文档全部监听的清理函数 */
+	detachListeners: () => void;
+	observer: MutationObserver;
+	fallbackEl: HTMLDivElement | null;
+	/** mouseup/selectionchange 后等 Lexis 的 fallback 计时 */
+	pendingFallbackTimer: number | null;
+	/** selectionchange 去抖计时 */
+	pendingSelectionDebounce: number | null;
+}
+
+/**
  * 选区浮动按钮控制器。
  *
  * 优先策略：检测 lexis 的 .lexis-sel-pill 出现后，把自己的按钮
@@ -49,13 +72,14 @@ export interface PillAction {
  * Fallback：若 lexis 未安装/未启用/选区被 lexis 拒绝（如 >60 字符），
  * 在 mouseup 后 FALLBACK_DELAY_MS 内未观察到 lexis pill，则弹我们自己的
  * .nihong-ai-pill（与 lexis 不冲突，且 z-index 同层）。
+ *
+ * 多窗口：attach() 绑主窗口；main.ts 在 workspace window-open/window-close
+ * 时调 attachWindow/detachWindow，每个窗口（pop-out）独立一份监听与 fallback pill。
  */
 export class SelectionPill {
 	private actions: PillAction[];
-	private fallbackEl: HTMLDivElement | null = null;
-	private observer: MutationObserver | null = null;
-	private pendingFallbackTimer: number | null = null;
-	private pendingSelectionDebounce: number | null = null;
+	/** 文档 → 绑定状态（主窗口 + 各 pop-out 窗口） */
+	private bindings = new Map<Document, DocBinding>();
 	private currentSelection = "";
 	/** 禁用 Lexis 悬浮窗（开关打开后 true）：不注入 Lexis pill，强制走自家 fallback */
 	private disabledLexis = false;
@@ -64,26 +88,46 @@ export class SelectionPill {
 	/** 移动端悬浮窗固定时距底端的距离（px） */
 	private mobileFixedBottom = 100;
 
-	private boundMouseUp: (e: MouseEvent) => void;
-	private boundScroll: (e: Event) => void;
-	private boundSelectionChange: () => void;
-	private boundKeyDown: (e: KeyboardEvent) => void;
-
 	constructor(actions: PillAction[]) {
 		this.actions = actions;
-		this.boundMouseUp = this.onMouseUp.bind(this);
-		this.boundScroll = this.onScroll.bind(this);
-		this.boundSelectionChange = this.onSelectionChange.bind(this);
-		this.boundKeyDown = this.onKeyDown.bind(this);
 	}
 
+	/** 绑定主窗口文档 */
 	attach(): void {
-		document.addEventListener("mouseup", this.boundMouseUp);
-		document.addEventListener("selectionchange", this.boundSelectionChange);
-		document.addEventListener("scroll", this.boundScroll, true);
-		document.addEventListener("keydown", this.boundKeyDown);
+		this.attachWindow(document);
+	}
 
-		this.observer = new MutationObserver((mutations) => {
+	/** 绑定一个窗口的文档（幂等）：监听 + Lexis observer + 记入 bindings */
+	attachWindow(doc: Document): void {
+		if (this.bindings.has(doc)) {
+			return;
+		}
+		const win = doc.defaultView;
+		if (!win) {
+			return;
+		}
+		const detachFns: (() => void)[] = [];
+		const listen = (
+			type: string,
+			listener: EventListenerOrEventListenerObject,
+			options?: boolean | AddEventListenerOptions,
+		): void => {
+			doc.addEventListener(type, listener, options);
+			detachFns.push(() => doc.removeEventListener(type, listener, options));
+		};
+
+		listen("mouseup", (e) => this.onMouseUp(doc, e as MouseEvent));
+		listen("selectionchange", () => this.onSelectionChange(doc));
+		listen("scroll", (e) => this.onScroll(doc, e), true);
+		listen("keydown", (e) => this.onKeyDown(doc, e as KeyboardEvent));
+
+		// 窗口获得焦点时更新活动文档（快捷键命令读活动窗口选区——
+		// focus 跟踪保证"活动窗口 = 当前聚焦窗口"，而非"最近选过词的窗口"）
+		const onFocus = () => setActiveDocument(doc);
+		win.addEventListener("focus", onFocus);
+		detachFns.push(() => win.removeEventListener("focus", onFocus));
+
+		const observer = new MutationObserver((mutations) => {
 			for (const m of mutations) {
 				m.addedNodes.forEach((node) => {
 					if (node.nodeType !== Node.ELEMENT_NODE) {
@@ -102,7 +146,46 @@ export class SelectionPill {
 				});
 			}
 		});
-		this.observer.observe(document.body, { childList: true, subtree: false });
+		observer.observe(doc.body, { childList: true, subtree: false });
+
+		logInfo("main", `pill 绑定窗口（${doc === document ? "主窗口" : "新窗口"}）`);
+		this.bindings.set(doc, {
+			doc,
+			win,
+			detachListeners: () => {
+				for (const fn of detachFns) {
+					fn();
+				}
+			},
+			observer,
+			fallbackEl: null,
+			pendingFallbackTimer: null,
+			pendingSelectionDebounce: null,
+		});
+	}
+
+	/** 解绑一个窗口的文档：移除监听/observer/fallback pill/计时器 */
+	detachWindow(doc: Document): void {
+		const binding = this.bindings.get(doc);
+		if (!binding) {
+			return;
+		}
+		binding.detachListeners();
+		binding.observer.disconnect();
+		this.clearFallbackTimer(binding);
+		this.clearSelectionDebounce(binding);
+		binding.fallbackEl?.remove();
+		binding.fallbackEl = null;
+		this.bindings.delete(doc);
+		logInfo("main", `pill 解绑窗口（${doc === document ? "主窗口" : "新窗口"}）`);
+		clearActiveDocument(doc);
+	}
+
+	/** 解绑全部窗口（插件卸载） */
+	detach(): void {
+		for (const doc of [...this.bindings.keys()]) {
+			this.detachWindow(doc);
+		}
 	}
 
 	/**
@@ -115,13 +198,15 @@ export class SelectionPill {
 	setDisabledLexis(disabled: boolean): void {
 		this.disabledLexis = disabled;
 		if (disabled) {
-			// 立即移除当前已存在的 Lexis pill
-			const existing = document.querySelector(LEXIS_PILL_SELECTOR);
-			if (existing instanceof HTMLElement) {
-				existing.remove();
+			// 立即移除各窗口当前已存在的 Lexis pill
+			for (const binding of this.bindings.values()) {
+				const existing = binding.doc.querySelector(LEXIS_PILL_SELECTOR);
+				if (existing instanceof HTMLElement) {
+					existing.remove();
+				}
 			}
 		} else {
-			// 恢复注入：对当前已显示的 Lexis pill 重新注入
+			// 恢复注入：对各窗口已显示的 Lexis pill 重新注入
 			this.refreshVisiblePill();
 		}
 	}
@@ -134,24 +219,26 @@ export class SelectionPill {
 	}
 
 	private refreshVisiblePill(): void {
-		// 禁用 Lexis 时：Lexis pill 已被 observer/setDisabledLexis 移除，
-		// 此处仅刷新自家 fallback（若在显示中）
-		if (this.disabledLexis) {
-			if (this.fallbackEl) {
-				this.hideFallback();
-				this.showFallback();
+		for (const binding of this.bindings.values()) {
+			// 禁用 Lexis 时：Lexis pill 已被 observer/setDisabledLexis 移除，
+			// 此处仅刷新自家 fallback（若在显示中）
+			if (this.disabledLexis) {
+				if (binding.fallbackEl) {
+					this.hideFallback(binding);
+					this.showFallback(binding);
+				}
+				continue;
 			}
-			return;
-		}
-		const lexisPill = document.querySelector(LEXIS_PILL_SELECTOR);
-		if (lexisPill instanceof HTMLElement) {
-			this.clearInjectedButtons(lexisPill);
-			this.injectInto(lexisPill);
-			return;
-		}
-		if (this.fallbackEl) {
-			this.hideFallback();
-			this.showFallback();
+			const lexisPill = binding.doc.querySelector(LEXIS_PILL_SELECTOR);
+			if (lexisPill instanceof HTMLElement) {
+				this.clearInjectedButtons(lexisPill);
+				this.injectInto(lexisPill);
+				continue;
+			}
+			if (binding.fallbackEl) {
+				this.hideFallback(binding);
+				this.showFallback(binding);
+			}
 		}
 	}
 
@@ -160,19 +247,11 @@ export class SelectionPill {
 		btns.forEach((b) => b.remove());
 	}
 
-	detach(): void {
-		document.removeEventListener("mouseup", this.boundMouseUp);
-		document.removeEventListener("selectionchange", this.boundSelectionChange);
-		document.removeEventListener("scroll", this.boundScroll, true);
-		document.removeEventListener("keydown", this.boundKeyDown);
-		this.observer?.disconnect();
-		this.observer = null;
-		this.clearFallbackTimer();
-		this.clearSelectionDebounce();
-		this.hideFallback();
-	}
-
-	private onMouseUp(e: MouseEvent): void {
+	private onMouseUp(doc: Document, e: MouseEvent): void {
+		const binding = this.bindings.get(doc);
+		if (!binding) {
+			return;
+		}
 		if (e.button !== 0) {
 			return;
 		}
@@ -190,78 +269,95 @@ export class SelectionPill {
 		) {
 			return;
 		}
-		const sel = this.readSelection();
+		const sel = this.readSelection(doc);
 		if (sel == null) {
-			this.hideFallback();
+			this.hideFallback(binding);
 			this.currentSelection = "";
 			return;
 		}
+		setActiveDocument(doc);
 		this.currentSelection = sel;
 		// 选区变化：复位 fallback 按钮视觉（实际可点性由 main 层 tryStartTask 兜底）
-		this.resetFallbackButtons();
-		this.scheduleShowAfterSelection();
+		this.resetFallbackButtons(binding);
+		this.scheduleShowAfterSelection(binding);
 	}
 
 	/**
 	 * 选区确定后启动 fallback 计时：等 FALLBACK_DELAY_MS 看 lexis 是否弹 pill，
 	 * 未弹则自己 fallback。mouseup（桌面）与 selectionchange 去抖（移动）共用此逻辑。
 	 */
-	private scheduleShowAfterSelection(): void {
-		this.clearFallbackTimer();
-		this.pendingFallbackTimer = window.setTimeout(() => {
+	private scheduleShowAfterSelection(binding: DocBinding): void {
+		this.clearFallbackTimer(binding);
+		binding.pendingFallbackTimer = binding.win.setTimeout(() => {
+			binding.pendingFallbackTimer = null;
 			// lexis 未弹 pill（或选区被其规则拒绝），自己弹
 			// 再校验一次选区仍有效
-			if (this.readSelection() != null) {
-				this.showFallback();
+			if (this.readSelection(binding.doc) != null) {
+				this.showFallback(binding);
 			}
 		}, FALLBACK_DELAY_MS);
 	}
 
-	private onSelectionChange(): void {
-		const sel = this.readSelection();
+	private onSelectionChange(doc: Document): void {
+		const binding = this.bindings.get(doc);
+		if (!binding) {
+			return;
+		}
+		const sel = this.readSelection(doc);
 		if (sel == null) {
-			this.clearSelectionDebounce();
-			this.hideFallback();
+			this.clearSelectionDebounce(binding);
+			this.hideFallback(binding);
 			this.currentSelection = "";
 			return;
 		}
+		setActiveDocument(doc);
 		// 移动端选区确定后 mouseup 不一定触发，用 selectionchange 兜底。
 		// 去抖 SELECTION_DEBOUNCE_MS 避免拖选过程中频繁触发，且让选区稳定。
-		this.clearSelectionDebounce();
-		this.pendingSelectionDebounce = window.setTimeout(() => {
-			this.pendingSelectionDebounce = null;
+		this.clearSelectionDebounce(binding);
+		binding.pendingSelectionDebounce = binding.win.setTimeout(() => {
+			binding.pendingSelectionDebounce = null;
 			// 去抖结束后再次校验选区仍有效（用户可能中途清空了）
-			const cur = this.readSelection();
+			const cur = this.readSelection(doc);
 			if (cur == null) {
-				this.hideFallback();
+				this.hideFallback(binding);
 				this.currentSelection = "";
 				return;
 			}
 			this.currentSelection = cur;
 			// 选区变化：复位 fallback 按钮视觉（实际可点性由 main 层 tryStartTask 兜底）
-			this.resetFallbackButtons();
+			this.resetFallbackButtons(binding);
 			// 复用 mouseup 的"等 lexis / fallback"逻辑
-			this.scheduleShowAfterSelection();
+			this.scheduleShowAfterSelection(binding);
 		}, SELECTION_DEBOUNCE_MS);
 	}
 
-	private onScroll(e: Event): void {
+	private onScroll(doc: Document, e: Event): void {
+		const binding = this.bindings.get(doc);
+		if (!binding) {
+			return;
+		}
 		// 只在主文档滚动时隐藏悬浮窗；忽略子容器（如日志面板、设置页内部）的滚动，
 		// 否则日志面板追加日志自动滚动会触发 document scroll capture 导致悬浮窗误关。
 		const target = e.target;
-		if (target === document || target === document.documentElement || target === document.body) {
-			this.hideFallback();
+		if (target === doc || target === doc.documentElement || target === doc.body) {
+			this.hideFallback(binding);
 		}
 	}
 
-	private onKeyDown(e: KeyboardEvent): void {
-		if (e.key === "Escape") {
-			this.hideFallback();
+	private onKeyDown(doc: Document, e: KeyboardEvent): void {
+		if (e.key !== "Escape") {
+			return;
 		}
+		const binding = this.bindings.get(doc);
+		if (!binding) {
+			return;
+		}
+		this.hideFallback(binding);
 	}
 
-	private readSelection(): string | null {
-		const sel = window.getSelection();
+	/** 读取指定文档所在窗口的选区（pop-out 窗口的选区不在主 window 里） */
+	private readSelection(doc: Document): string | null {
+		const sel = doc.getSelection();
 		if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
 			return null;
 		}
@@ -285,14 +381,20 @@ export class SelectionPill {
 		if (this.disabledLexis) {
 			return;
 		}
+		const doc = lePill.ownerDocument;
+		const binding = this.bindings.get(doc);
+		if (!binding) {
+			return;
+		}
 		// 仅当存在有效选区时才注入（避免 lexis 在我们选区已失效后仍弹 pill）
-		const sel = this.readSelection();
+		const sel = this.readSelection(doc);
 		if (sel != null) {
+			setActiveDocument(doc);
 			this.currentSelection = sel;
 		}
 		// 取消 fallback 计时：lexis 已弹 pill
-		this.clearFallbackTimer();
-		this.hideFallback();
+		this.clearFallbackTimer(binding);
+		this.hideFallback(binding);
 
 		for (const action of this.actions) {
 			if (lePill.querySelector(`[${ACTION_ATTR}="${action.id}"]`)) {
@@ -312,10 +414,12 @@ export class SelectionPill {
 				if (btn.getAttribute("data-busy") === "true") {
 					return;
 				}
-				const text = this.currentSelection || this.readSelection() || "";
+				const text = this.currentSelection || this.readSelection(doc) || "";
 				if (!text) {
 					return;
 				}
+				// 按钮所在窗口即活动窗口（卡片/弹窗要挂进同一窗口）
+				setActiveDocument(doc);
 				// 仅禁用被点击按钮自身；防重入由 main 的 tryStartTask 统一处理
 				this.markBusy(btn, true);
 				void Promise.resolve(action.handler(text)).finally(() => {
@@ -347,7 +451,11 @@ export class SelectionPill {
 			return;
 		}
 		el.setCssStyles({ transform: "", bottom: "" });
-		const sel = window.getSelection();
+		const win = el.ownerDocument.defaultView;
+		if (!win) {
+			return;
+		}
+		const sel = win.getSelection();
 		if (!sel || sel.rangeCount === 0) {
 			return;
 		}
@@ -360,12 +468,12 @@ export class SelectionPill {
 		const ph = el.offsetHeight;
 		if (pw === 0 || ph === 0) {
 			// 尚未布局，下一帧再试
-			window.requestAnimationFrame(() => this.repositionPill(pill));
+			win.requestAnimationFrame(() => this.repositionPill(pill));
 			return;
 		}
 		const margin = 6;
-		const vw = window.innerWidth;
-		const vh = window.innerHeight;
+		const vw = win.innerWidth;
+		const vh = win.innerHeight;
 		// 水平：默认贴选区左边缘，右溢出则左移，仍超宽则贴左 6px
 		let left = Math.max(margin, Math.min(rect.left, vw - pw - margin));
 		if (rect.left + pw > vw - margin) {
@@ -397,11 +505,11 @@ export class SelectionPill {
 	}
 
 	/** 选区变化时复位 fallback pill 所有按钮的视觉状态（按钮实际可点性由 main 层 tryStartTask 兜底） */
-	private resetFallbackButtons(): void {
-		if (!this.fallbackEl) {
+	private resetFallbackButtons(binding: DocBinding): void {
+		if (!binding.fallbackEl) {
 			return;
 		}
-		const btns = this.fallbackEl.querySelectorAll(".nihong-ai-pill-btn");
+		const btns = binding.fallbackEl.querySelectorAll(".nihong-ai-pill-btn");
 		btns.forEach((el) => {
 			if (el.instanceOf(HTMLElement)) {
 				this.markBusy(el, false);
@@ -411,16 +519,17 @@ export class SelectionPill {
 
 	// ====== Fallback pill（lexis 未弹时） ======
 
-	private showFallback(): void {
+	private showFallback(binding: DocBinding): void {
+		const { doc, win } = binding;
 		// 双保险：未禁用 Lexis 时，若 lexis 已弹 pill 则不弹自家 fallback，避免重复
 		// （禁用模式下 Lexis pill 已被移除，此处必为 false，照常弹自家 fallback）
 		if (
 			!this.disabledLexis &&
-			document.querySelector(LEXIS_PILL_SELECTOR)
+			doc.querySelector(LEXIS_PILL_SELECTOR)
 		) {
 			return;
 		}
-		const sel = window.getSelection();
+		const sel = win.getSelection();
 		if (!sel || sel.rangeCount === 0) {
 			return;
 		}
@@ -428,8 +537,8 @@ export class SelectionPill {
 		if (!rect || (rect.width === 0 && rect.height === 0)) {
 			return;
 		}
-		this.ensureFallbackEl();
-		const el = this.fallbackEl!;
+		this.ensureFallbackEl(binding);
+		const el = binding.fallbackEl!;
 		// 移动端：固定位置（距底端 mobileFixedBottom px 居中），不跟随选区
 		if (Platform.isMobileApp && this.mobileFixed) {
 			this.positionFixedCenter(el);
@@ -439,23 +548,24 @@ export class SelectionPill {
 		el.setCssStyles({ bottom: "", transform: "" });
 		const gap = 6;
 		const pillW = 28 + this.actions.length * 70;
-		let top = rect.bottom + gap + window.scrollY;
-		let left = rect.left + window.scrollX + (rect.width - pillW) / 2;
+		let top = rect.bottom + gap + win.scrollY;
+		let left = rect.left + win.scrollX + (rect.width - pillW) / 2;
 		if (left < 4) {
 			left = 4;
 		}
-		const maxLeft = window.innerWidth - pillW - 4;
+		const maxLeft = win.innerWidth - pillW - 4;
 		if (left > maxLeft) {
 			left = maxLeft;
 		}
 		el.setCssStyles({ top: `${top}px`, left: `${left}px`, display: "inline-flex" });
 	}
 
-	private ensureFallbackEl(): void {
-		if (this.fallbackEl) {
+	private ensureFallbackEl(binding: DocBinding): void {
+		if (binding.fallbackEl) {
 			return;
 		}
-		const div = document.body.createDiv({
+		const doc = binding.doc;
+		const div = doc.body.createDiv({
 			cls: "nihong-ai-pill",
 			attr: { id: FALLBACK_PILL_ID },
 		});
@@ -480,6 +590,8 @@ export class SelectionPill {
 				if (!text) {
 					return;
 				}
+				// 按钮所在窗口即活动窗口（卡片/弹窗要挂进同一窗口）
+				setActiveDocument(doc);
 				// 仅禁用被点击按钮自身；防重入由 main 的 tryStartTask 统一处理
 				// 不 hideFallback / currentSelection=""：保留 pill 供并行任务
 				this.markBusy(btn, true);
@@ -488,26 +600,26 @@ export class SelectionPill {
 				});
 			});
 		}
-		this.fallbackEl = div;
+		binding.fallbackEl = div;
 	}
 
-	private hideFallback(): void {
-		if (this.fallbackEl) {
-			this.fallbackEl.setCssStyles({ display: "none" });
+	private hideFallback(binding: DocBinding): void {
+		if (binding.fallbackEl) {
+			binding.fallbackEl.setCssStyles({ display: "none" });
 		}
 	}
 
-	private clearFallbackTimer(): void {
-		if (this.pendingFallbackTimer != null) {
-			window.clearTimeout(this.pendingFallbackTimer);
-			this.pendingFallbackTimer = null;
+	private clearFallbackTimer(binding: DocBinding): void {
+		if (binding.pendingFallbackTimer != null) {
+			binding.win.clearTimeout(binding.pendingFallbackTimer);
+			binding.pendingFallbackTimer = null;
 		}
 	}
 
-	private clearSelectionDebounce(): void {
-		if (this.pendingSelectionDebounce != null) {
-			window.clearTimeout(this.pendingSelectionDebounce);
-			this.pendingSelectionDebounce = null;
+	private clearSelectionDebounce(binding: DocBinding): void {
+		if (binding.pendingSelectionDebounce != null) {
+			binding.win.clearTimeout(binding.pendingSelectionDebounce);
+			binding.pendingSelectionDebounce = null;
 		}
 	}
 }

@@ -1,4 +1,5 @@
 import {
+	MarkdownView,
 	Notice,
 	Plugin,
 	TFile,
@@ -9,6 +10,7 @@ import {
 	NihongAIExplainSettings,
 	NihongAIExplainSettingTab,
 } from "./settings";
+import { getActiveWindow, setActiveDocument } from "./activeDoc";
 import { SelectionPill, type PillAction } from "./pill";
 import { TranslateService } from "./translate/service";
 import { LRUTranslateCache } from "./translate/cache";
@@ -116,11 +118,48 @@ export default class NihongAIExplainPlugin extends Plugin {
 
 		this.pill = new SelectionPill(this.buildPillActions());
 		this.pill.attach();
+		// pop-out 新窗口（独立 BrowserWindow，各有自己的 document）打开/关闭时，
+		// 给 pill 增/删该窗口的事件绑定，选词悬浮窗才能在新窗口里工作
+		this.registerEvent(
+			this.app.workspace.on("window-open", (ww) => {
+				this.pill?.attachWindow(ww.win.document);
+			}),
+		);
+		this.registerEvent(
+			this.app.workspace.on("window-close", (ww) => {
+				this.pill?.detachWindow(ww.win.document);
+			}),
+		);
+		// 懒绑定兜底（Lexis WorkspaceDocuments 同款）：active leaf 跟随焦点跨窗口，
+		// 聚焦到未绑定窗口的叶子时补绑（attachWindow 幂等）。
+		// 关键盲区：插件加载时 active leaf 可能已经落在 pop-out 里（重启恢复 / 插件重载时
+		// 焦点在新窗口）——之后直接操作该窗口不触发 active-leaf-change，永不被绑定。
+		// 故加载时主动绑一次「最近使用的叶子」所在窗口（Lexis start() 同款）；
+		// 启动时布局尚未恢复（getMostRecentLeaf 为 null），onLayoutReady 再补一次。
+		const bindRecentLeafDoc = () => {
+			const doc = this.app.workspace.getMostRecentLeaf()?.view?.containerEl?.ownerDocument;
+			if (doc) {
+				this.pill?.attachWindow(doc);
+			}
+		};
+		this.registerEvent(
+			this.app.workspace.on("active-leaf-change", (leaf) => {
+				const doc = leaf?.view?.containerEl?.ownerDocument;
+				if (doc) {
+					this.pill?.attachWindow(doc);
+				}
+			}),
+		);
+		bindRecentLeafDoc();
+		this.app.workspace.onLayoutReady(bindRecentLeafDoc);
 		this.applyLexisPillDisabled();
 		this.applyMobileFixedPill();
-
 		this.registerEvent(
-			this.app.workspace.on("editor-menu", (menu, editor) => {
+			this.app.workspace.on("editor-menu", (menu, editor, info) => {
+				// 右键菜单在哪个窗口弹出，卡片/选区就读哪个窗口（编辑视图容器所属 document）
+				setActiveDocument(
+					info instanceof MarkdownView ? info.containerEl?.ownerDocument : null,
+				);
 				const sel = editor.getSelection().trim();
 				if (!sel) {
 					return;
@@ -178,71 +217,31 @@ export default class NihongAIExplainPlugin extends Plugin {
 		this.addCommand({
 			id: "explain-selection",
 			name: "AI 讲解选中文字",
-			callback: () => {
-				const sel = window.getSelection();
-				const text = sel ? selectionToCleanText(sel).trim() : "";
-				if (!text) {
-					new Notice("请先选中一段文字");
-					return;
-				}
-				void this.explain(text);
-			},
+			callback: () => void this.withSelectionText((text) => void this.explain(text)),
 		});
 
 		this.addCommand({
 			id: "translate-selection",
 			name: "翻译选中文字",
-			callback: () => {
-				const sel = window.getSelection();
-				const text = sel ? selectionToCleanText(sel).trim() : "";
-				if (!text) {
-					new Notice("请先选中一段文字");
-					return;
-				}
-				void this.translate(text);
-			},
+			callback: () => void this.withSelectionText((text) => void this.translate(text)),
 		});
 
 		this.addCommand({
 			id: "grammar-selection",
 			name: "语法拆解选中文字",
-			callback: () => {
-				const sel = window.getSelection();
-				const text = sel ? selectionToCleanText(sel).trim() : "";
-				if (!text) {
-					new Notice("请先选中一段文字");
-					return;
-				}
-				void this.grammar(text);
-			},
+			callback: () => void this.withSelectionText((text) => void this.grammar(text)),
 		});
 
 		this.addCommand({
 			id: "lookup-selection",
 			name: "查词典选中文字",
-			callback: () => {
-				const sel = window.getSelection();
-				const text = sel ? selectionToCleanText(sel).trim() : "";
-				if (!text) {
-					new Notice("请先选中一段文字");
-					return;
-				}
-				void this.lookup(text);
-			},
+			callback: () => void this.withSelectionText((text) => void this.lookup(text)),
 		});
 
 		this.addCommand({
 			id: "speak-selection",
 			name: "朗读选中文字",
-			callback: () => {
-				const sel = window.getSelection();
-				const text = sel ? selectionToCleanText(sel).trim() : "";
-				if (!text) {
-					new Notice("请先选中一段文字");
-					return;
-				}
-				void this.speakText(text);
-			},
+			callback: () => void this.withSelectionText((text) => this.speakText(text)),
 		});
 
 		this.addCommand({
@@ -368,6 +367,22 @@ export default class NihongAIExplainPlugin extends Plugin {
 	/** 语法拆解用的大模型分组 */
 	private getGrammarModelGroup(): ModelGroup {
 		return this.getModelGroup(this.settings.grammarModelGroupId, "语法拆解");
+	}
+
+	/**
+	 * 读取活动窗口的选区文本并执行动作（快捷键命令用）。
+	 * 选区从活动窗口读——pop-out 新窗口里的选区不在主 window 里，
+	 * 裸 window.getSelection() 在新窗口里恒为空（会误报"请先选中一段文字"）。
+	 * 无有效选区时提示并跳过。
+	 */
+	private withSelectionText(action: (text: string) => void): void {
+		const sel = getActiveWindow().getSelection();
+		const text = sel ? selectionToCleanText(sel).trim() : "";
+		if (!text) {
+			new Notice("请先选中一段文字");
+			return;
+		}
+		action(text);
 	}
 
 	/** 朗读选区文本 */

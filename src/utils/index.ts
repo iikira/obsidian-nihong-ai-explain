@@ -1,3 +1,4 @@
+import { getActiveWindow } from "../activeDoc";
 import { normalizePath, type Vault } from "obsidian";
 
 /** 讲解/文件名相关常量 */
@@ -54,9 +55,9 @@ export async function ensureFolder(
 	}
 }
 
-/** 读取当前选区的视口位置；无有效选区时返回 null */
+/** 读取当前选区的视口位置（从活动窗口读——pop-out 新窗口里的选区不在主 window 里）；无有效选区时返回 null */
 export function getSelectionRect(): DOMRect | null {
-	const sel = window.getSelection();
+	const sel = getActiveWindow().getSelection();
 	if (!sel || sel.rangeCount === 0) {
 		return null;
 	}

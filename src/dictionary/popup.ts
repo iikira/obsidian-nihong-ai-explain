@@ -1,3 +1,4 @@
+import { getActiveDocument } from "../activeDoc";
 import { positionCard } from "../popupUtils";
 import { getFuriganaSegments } from "./furigana";
 import { tagLabel } from "./tagZh";
@@ -9,11 +10,17 @@ type State = "loading" | "result" | "error" | "empty";
 
 export class DictionaryPopup {
 	private el: HTMLDivElement | null = null;
+	/** 隐藏监听（scroll/mousedown）当前挂在哪个窗口的 document 上 */
+	private listenedDoc: Document | null = null;
 	private scrollHandler = (e: Event): void => {
-		// 只在主文档滚动时隐藏卡片；忽略子容器（如卡片内部、日志面板、设置页）的滚动，
+		// 只在卡片所属窗口的主文档滚动时隐藏卡片；忽略子容器（如卡片内部、日志面板、设置页）的滚动，
 		// 否则日志面板追加日志自动滚动会触发 document scroll capture 导致卡片误关。
+		const doc = this.listenedDoc;
+		if (!doc) {
+			return;
+		}
 		const target = e.target;
-		if (target === document || target === document.documentElement || target === document.body) {
+		if (target === doc || target === doc.documentElement || target === doc.body) {
 			this.hide();
 		}
 	};
@@ -71,18 +78,25 @@ export class DictionaryPopup {
 			this.el.remove();
 			this.el = null;
 		}
-		document.removeEventListener("scroll", this.scrollHandler, true);
-		if (this.externalClickHandler) {
-			document.removeEventListener("mousedown", this.externalClickHandler);
+		if (this.listenedDoc) {
+			this.listenedDoc.removeEventListener("scroll", this.scrollHandler, true);
+			if (this.externalClickHandler) {
+				this.listenedDoc.removeEventListener("mousedown", this.externalClickHandler);
+			}
 			this.externalClickHandler = null;
+			this.listenedDoc = null;
 		}
 	}
 
 	private ensureEl(): void {
+		// 卡片挂在活动窗口；若已存在的卡片挂在别的窗口（跨窗口重查），丢弃重建
+		if (this.el && this.el.ownerDocument !== getActiveDocument()) {
+			this.hide();
+		}
 		if (this.el) {
 			return;
 		}
-		const div = document.body.createDiv({ cls: CARD_CLASS });
+		const div = getActiveDocument().body.createDiv({ cls: CARD_CLASS });
 		const fs = this.getFontSize?.() ?? 0;
 		if (fs > 0) {
 			div.setCssProps({ "--nihong-ai-dict-fs": `${fs}px` });
@@ -376,23 +390,29 @@ export class DictionaryPopup {
 	}
 
 	private attachHideListeners(): void {
-		// 先卸载旧监听，避免 lookupInPopup 重查时累积重复绑定
-		document.removeEventListener("scroll", this.scrollHandler, true);
-		if (this.externalClickHandler) {
-			document.removeEventListener("mousedown", this.externalClickHandler);
+		// 先卸载旧监听（可能挂在上一个窗口的 document 上），避免 lookupInPopup 重查时累积重复绑定
+		const oldDoc = this.listenedDoc;
+		if (oldDoc) {
+			oldDoc.removeEventListener("scroll", this.scrollHandler, true);
+			if (this.externalClickHandler) {
+				oldDoc.removeEventListener("mousedown", this.externalClickHandler);
+			}
 		}
 		if (this.el) {
 			this.el.removeEventListener("copy", this.copyHandler);
 			this.el.removeEventListener("click", this.clickHandler);
 		}
-		document.addEventListener("scroll", this.scrollHandler, true);
+		// 隐藏监听挂到卡片所属窗口的 document 上（pop-out 新窗口里滚动/点击都发生在那个窗口）
+		const doc = this.el?.ownerDocument ?? getActiveDocument();
+		doc.addEventListener("scroll", this.scrollHandler, true);
 		this.externalClickHandler = (e: MouseEvent): void => {
 			if (e.target instanceof Element && e.target.closest(`.${CARD_CLASS}`)) {
 				return;
 			}
 			this.hide();
 		};
-		document.addEventListener("mousedown", this.externalClickHandler);
+		doc.addEventListener("mousedown", this.externalClickHandler);
+		this.listenedDoc = doc;
 		if (this.el) {
 			this.el.addEventListener("copy", this.copyHandler);
 			this.el.addEventListener("click", this.clickHandler);
@@ -430,7 +450,7 @@ export class DictionaryPopup {
 
 	/** 复制时剥离振假名 <rt>，只留汉字本体 */
 	private sanitizeCopy(e: ClipboardEvent): void {
-		const selection = document.getSelection();
+		const selection = (this.el?.ownerDocument ?? document).getSelection();
 		if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
 			return;
 		}
